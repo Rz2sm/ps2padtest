@@ -1,6 +1,9 @@
 EE_BIN = padtest.elf
 EE_OBJS = main.o
-EE_LIBS = -lpad -ldebug -lgraph
+GSKIT ?= $(PS2DEV)/gsKit
+EE_INCS = -I$(GSKIT)/include
+EE_LDFLAGS = -L$(GSKIT)/lib
+EE_LIBS = -lpad -lgskit -ldmakit -lm
 
 all: $(EE_BIN)
 
