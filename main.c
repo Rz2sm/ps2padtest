@@ -483,7 +483,7 @@ static const Step steps[] = {
 
 static int port = -1, step, done_wait, skip_hold, nfail;
 static int failed[64];
-static float pitch, yaw_phase;
+static float pitch;
 
 static void centred(int y, int s, u64 c, const char *str)
 {
@@ -496,14 +496,31 @@ static void unlock_mode(int p)
     wait_ready(p);
 }
 
+#define SHOULDERS (BIT(P_L1) | BIT(P_L2) | BIT(P_R1) | BIT(P_R2))
+#define SEL_START (BIT(P_SELECT) | BIT(P_START))
+
+static int free_mode, kind, realign, restart_hold;
+static unsigned int prev_held;
+static int wait_release;
+
+static void new_test(void)
+{
+    step = done_wait = skip_hold = nfail = 0;
+    free_mode = restart_hold = realign = 0;
+    kind = 7;
+    wait_release = 1;   /* let go of SELECT+START first */
+    prev_held = 0xffff;     /* ignore buttons that are already down */
+}
+
 static void frame(int tick)
 {
     View v;
     struct padButtonStatus s;
     char t[64], motors[6] = {0, 0, 0, 0, 0, 0};
-    unsigned int held = 0;
+    char align[6] = {0, 1, 0xff, 0xff, 0xff, 0xff};
+    unsigned int held = 0, pressed;
     const Step *st = NULL;
-    int i, got = 0, bottom = gs->Height - 92;
+    int i, got = 0, read_ok = 0, switched = 0, bottom = gs->Height - 92;
     float goal = 0;
 
     memset(&s, 0, sizeof s);
@@ -512,77 +529,127 @@ static void frame(int tick)
     v.pulse = tick;
     for (i = 0; i < 4; i++) v.stick[i] = 128;
 
+    /* only a real unplug ends the session: a mode change is briefly busy */
     if (port >= 0 && padGetState(port, 0) == PAD_STATE_DISCONN) port = -1;
     if (port < 0) {
         for (i = 0; i < 2; i++)
             if (connected(i)) {
                 port = i;
                 pad_setup(i);
-                step = done_wait = skip_hold = nfail = 0;
                 unlock_mode(i);     /* let the ANALOG button work */
+                new_test();
                 break;
             }
     }
 
     if (port >= 0 && connected(port) && padRead(port, 0, &s)) {
+        read_ok = 1;
         held = 0xffff ^ s.btns;
         if ((s.mode >> 4) == 7) {
             v.stick[0] = s.ljoy_h; v.stick[1] = s.ljoy_v;
             v.stick[2] = s.rjoy_h; v.stick[3] = s.rjoy_v;
         }
+        if ((s.mode >> 4) != kind) {        /* ANALOG was pressed */
+            kind = s.mode >> 4;
+            switched = realign = 1;
+        }
     }
+    pressed = read_ok ? held & ~prev_held : 0;
+    if (read_ok) prev_held = held;
     v.held = held;
-    v.led = (s.mode >> 4) == 7;
+    v.led = port >= 0 && kind == 7;
 
-    if (port >= 0 && step < NSTEPS) {
+    if (port >= 0 && !free_mode && step < NSTEPS) {
         st = &steps[step];
-        if (done_wait) {
-            /* wait until everything is released, then go on */
+        if (wait_release) {
+            if (read_ok && !held) wait_release = 0;
+        } else if (done_wait) {
+            /* wait until everything is released, then go on. A stuck button
+               must not freeze the test, so move on anyway after 5 s */
             int centre = 1;
             for (i = 0; i < 4; i++)
                 if (abs(v.stick[i] - 128) > 50) centre = 0;
-            /* a stuck button must not freeze the test: move on after 5 s */
             if (++done_wait > 20 && ((!held && centre) || done_wait > 300)) {
+                /* a dead ANALOG button fails both light steps at once */
+                if (st->type == T_MODE && st->a == 4 && nfail &&
+                    failed[nfail - 1] == step) step++;
                 step++; done_wait = skip_hold = 0;
-                if (steps[step - 1].type == T_MODE && step < NSTEPS &&
-                    steps[step].type != T_MODE)
-                    pad_setup(port);   /* lock analog again for the rest */
             }
-        } else if (st->type == T_MODE) {
-            v.mode_want = 1;
-            got = (s.mode >> 4) == st->a;
-        } else if (st->type == T_BUTTON) {
-            v.want = st->mask;
-            got = (held & st->mask) == st->mask;
-        } else if (st->type == T_STICK) {
-            int ax = v.stick[st->a * 2] - 128, ay = v.stick[st->a * 2 + 1] - 128;
-            v.arrow_stick = st->a; v.arrow_x = st->x; v.arrow_y = st->y;
-            got = st->x ? ax * st->x > 100 : -ay * st->y > 100;
-        } else {
-            if (st->a == 0) motors[0] = (tick / 30) & 1;
-            else motors[1] = ((tick / 30) & 1) ? 0xd0 : 0;
-            got = held & BIT(P_CIR);
-            if (held & BIT(P_CROSS)) { failed[nfail++] = step; done_wait = 1; }
+        } else if (read_ok) {
+            unsigned int wanted = st->mask, ignore = SEL_START;
+            if (st->type == T_MODE) {
+                v.mode_want = 1;
+                got = kind == st->a;
+            } else if (st->type == T_BUTTON) {
+                v.want = st->mask;
+                got = (held & st->mask) == st->mask;
+            } else if (st->type == T_STICK) {
+                int ax = v.stick[st->a * 2] - 128;
+                int ay = v.stick[st->a * 2 + 1] - 128;
+                v.arrow_stick = st->a; v.arrow_x = st->x; v.arrow_y = st->y;
+                got = st->x ? ax * st->x > 100 : -ay * st->y > 100;
+                ignore |= BIT(P_L3) | BIT(P_R3);    /* easy to click */
+            } else {
+                if (st->a == 0) motors[0] = (tick / 30) & 1;
+                else motors[1] = ((tick / 30) & 1) ? 0xd0 : 0;
+                got = (pressed & BIT(P_CIR)) != 0;
+                wanted = BIT(P_CIR) | BIT(P_CROSS);
+                if (pressed & BIT(P_CROSS)) {
+                    failed[nfail++] = step; done_wait = 1;
+                }
+            }
+
+            if (got && !done_wait) done_wait = 1;
+            if (!done_wait) {
+                /* wrong button or ANALOG: go to free mode */
+                if ((pressed & ~wanted & ~ignore) ||
+                    (switched && st->type != T_MODE))
+                    free_mode = 1;
+                /* SELECT / START: a tap is wrong, holding 3 s skips */
+                if (held & SEL_START & ~wanted) {
+                    if (++skip_hold > 180) {
+                        failed[nfail++] = step; done_wait = 1; free_mode = 0;
+                    }
+                } else {
+                    if (skip_hold > 0) free_mode = 1;
+                    skip_hold = 0;
+                }
+            }
+            if (st->type == T_BUTTON && (st->mask & SHOULDERS))
+                goal = 1.18f;                       /* turn to show the top */
         }
-        if (got && !done_wait) done_wait = 1;
-        /* hold SELECT or START for 3 s to skip a part that does not work */
-        if (!done_wait && (held & (BIT(P_SELECT) | BIT(P_START)))) {
-            if (++skip_hold > 180) { failed[nfail++] = step; done_wait = 1; }
-        } else skip_hold = 0;
-        if (st->type == T_BUTTON &&
-            (st->mask & (BIT(P_L1) | BIT(P_L2) | BIT(P_R1) | BIT(P_R2))))
-            goal = 1.18f;                          /* turn to show the top */
     }
 
-    if (port >= 0 && pads[port].rumble && padGetReqState(port, 0) != PAD_RSTAT_BUSY)
-        padSetActDirect(port, 0, motors);
+    if (port >= 0 && !free_mode && step >= NSTEPS && pressed) free_mode = 1;
+
+    if (port >= 0 && free_mode) {
+        if (held & SHOULDERS) goal = 1.18f;
+        if (held & BIT(P_SELECT)) {
+            motors[0] = (held & BIT(P_L1)) ? 1 : 0;
+            motors[1] = (held & BIT(P_R1)) ? 0xff : 0;
+        }
+        if ((held & SEL_START) == SEL_START) {
+            if (++restart_hold > 120) {
+                new_test();
+                if (kind != 7) kind = s.mode >> 4;
+            }
+        } else restart_hold = 0;
+    }
+
+    if (port >= 0 && pads[port].rumble &&
+        padGetReqState(port, 0) != PAD_RSTAT_BUSY && connected(port)) {
+        if (realign) {          /* motors need this again after ANALOG */
+            padSetActAlign(port, 0, align);
+            realign = 0;
+        } else padSetActDirect(port, 0, motors);
+    }
 
     pitch += (goal - pitch) * 0.12f;
-    yaw_phase += 0.018f;
-    v.pitch = pitch - 0.16f;
-    v.yaw = sinf(yaw_phase) * (port < 0 ? 0.5f : 0.09f);
+    v.pitch = pitch - 0.16f;        /* fixed viewing angle, no swaying */
+    v.yaw = 0;
 
-    background(port >= 0 && step >= NSTEPS ? (nfail ? 2 : 1) : 0);
+    background(port >= 0 && !free_mode && step >= NSTEPS ?
+               (nfail ? 2 : 1) : 0);
     draw_model(&v);
 
     text(34, 30, 2, WHITE, "PS2 PAD TEST");
@@ -592,6 +659,19 @@ static void frame(int tick)
     }
     snprintf(t, sizeof t, "PORT %d  ID %02X", port + 1, s.mode);
     text(gs->Width - 34 - (int)strlen(t) * 12, 30, 2, WHITE, t);
+
+    if (free_mode) {
+        centred(bottom, 3, YELLOW, "FREE MODE");
+        if (kind == 7) {
+            snprintf(t, sizeof t, "L %3d %3d   R %3d %3d", v.stick[0],
+                     v.stick[1], v.stick[2], v.stick[3]);
+            centred(bottom + 28, 2, WHITE, t);
+        } else centred(bottom + 28, 2, WHITE, "ANALOG OFF");
+        centred(bottom + 50, 1, WHITE, "SELECT+L1 OR R1: RUMBLE");
+        centred(bottom + 64, 1, WHITE,
+                "HOLD SELECT+START: BACK TO GUIDED TEST");
+        return;
+    }
 
     if (step >= NSTEPS) {
         centred(bottom, 3, WHITE, nfail ? "CHECK THESE PARTS" : "ALL OK");
@@ -618,7 +698,8 @@ static void frame(int tick)
                  v.stick[st->a * 2 + 1]);
         centred(bottom + 36, 2, WHITE, t);
     }
-    centred(bottom + 60, 1, WHITE, "BROKEN PART: HOLD SELECT OR START TO SKIP");
+    centred(bottom + 60, 1, WHITE,
+            "WRONG BUTTON: FREE MODE   HOLD SELECT OR START: SKIP");
 }
 
 static void init_video(void)
